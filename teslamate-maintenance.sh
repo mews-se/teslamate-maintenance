@@ -53,7 +53,7 @@ sql_show() { dc exec -T "$DB_SVC" psql -U "$DB_USER" -d "$DB_NAME" -X -P pager=o
 
 env_get() { sed -n "s/^$1=//p" "$TM_DIR/.env" 2>/dev/null | tail -1 | tr -d '\r"'; }
 
-db_running() { dc ps --status running --services 2>/dev/null | grep -qx "$DB_SVC"; }
+db_running() { grep -qx "$DB_SVC" <<< "$(dc ps --status running --services 2>/dev/null)"; }
 
 ensure_db_running() {
     db_running || die "Database service '$DB_SVC' is not running. Start the stack first: docker compose up -d"
@@ -98,14 +98,14 @@ setup() {
     local services
     services=$(dc config --services 2>/dev/null) || die "docker compose config failed in $TM_DIR"
 
-    if echo "$services" | grep -qx database; then
+    if grep -qx database <<< "$services"; then
         DB_SVC=database
-    elif echo "$services" | grep -qx db; then
+    elif grep -qx db <<< "$services"; then
         DB_SVC=db
     else
         die "Found neither a 'database' nor a 'db' service in the compose file."
     fi
-    echo "$services" | grep -qx teslamate || die "No 'teslamate' service in the compose file."
+    grep -qx teslamate <<< "$services" || die "No 'teslamate' service in the compose file."
 
     DB_USER=$(env_get TM_DB_USER); DB_USER=${DB_USER:-teslamate}
     DB_NAME=$(env_get TM_DB_NAME); DB_NAME=${DB_NAME:-teslamate}
@@ -122,8 +122,8 @@ setup() {
 verify_dump() {
     local f=$1
     [ -s "$f" ] || { err "Dump $f is empty."; return 1; }
-    head -c 4096 "$f" | grep -q "PostgreSQL database dump" || { err "Dump $f does not look like a pg_dump file."; return 1; }
-    tail -n 5 "$f" | grep -q "PostgreSQL database dump complete" || { err "Dump $f is incomplete (no end marker)."; return 1; }
+    grep -q "PostgreSQL database dump" < <(head -c 4096 "$f") || { err "Dump $f does not look like a pg_dump file."; return 1; }
+    grep -q "PostgreSQL database dump complete" < <(tail -n 5 "$f") || { err "Dump $f is incomplete (no end marker)."; return 1; }
     return 0
 }
 
@@ -266,7 +266,7 @@ menu_close() {
         table=charging_processes; module=ChargingProcess; fn=complete_charging_process; label=charge
     fi
     ensure_db_running
-    dc ps --status running --services | grep -qx teslamate || die "The teslamate service must be running for this."
+    grep -qx teslamate <<< "$(dc ps --status running --services)" || die "The teslamate service must be running for this."
 
     msg "Unfinished ${label}s (no end date):"
     sql_show "SELECT id, car_id, start_date FROM $table WHERE end_date IS NULL ORDER BY start_date DESC LIMIT 20"
