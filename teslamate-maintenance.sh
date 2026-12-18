@@ -200,20 +200,21 @@ menu_backup() {
 
 # ------------------------------------------------------------------- restore
 
-# loads a verified dump into the database, docs recipe; services must be handled by caller
+# loads a verified dump into the database, docs recipe; services must be handled by caller.
+# schema reset and load run as one transaction, so a failure leaves the database as it was
 restore_into_db() {
     local f=$1
-    msg "Dropping and reinitializing schemas ..."
-    dc exec -T "$DB_SVC" psql -v ON_ERROR_STOP=1 -U "$DB_USER" -d "$DB_NAME" <<'SQL' || return 1
+    msg "Replacing the schemas and loading the dump (this can take a few minutes) ..."
+    {
+        cat <<'SQL'
 DROP SCHEMA IF EXISTS public CASCADE;
 DROP SCHEMA IF EXISTS private CASCADE;
 CREATE SCHEMA public;
 CREATE EXTENSION cube WITH SCHEMA public;
 CREATE EXTENSION earthdistance WITH SCHEMA public;
 SQL
-    msg "Loading dump (this can take a few minutes) ..."
-    dc exec -T "$DB_SVC" psql -q -v ON_ERROR_STOP=1 -U "$DB_USER" -d "$DB_NAME" < "$f" >/dev/null || return 1
-    return 0
+        cat "$f"
+    } | dc exec -T "$DB_SVC" psql -q -1 -v ON_ERROR_STOP=1 -U "$DB_USER" -d "$DB_NAME" -f - >/dev/null
 }
 
 menu_restore() {
@@ -262,11 +263,11 @@ menu_restore() {
     sql "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname='$DB_NAME' AND pid <> pg_backend_pid()" >/dev/null
 
     if ! restore_into_db "$f"; then
-        err "RESTORE FAILED. Application services are left stopped."
-        err "The database may be incomplete. A safety backup of the pre-restore state is at:"
-        err "  $safety"
-        err "Restore it with this script once the cause is fixed, then: docker compose up -d"
-        exit 1
+        err "RESTORE FAILED and was rolled back, the database is as it was before."
+        msg "Starting application services again ..."
+        # shellcheck disable=SC2086
+        dc start $apps || err "Could not start them: docker compose up -d"
+        return 1
     fi
 
     msg "Database restored. Starting application services ..."
