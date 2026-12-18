@@ -154,18 +154,21 @@ verify_dump() {
     return 0
 }
 
-# creates a verified dump; sets BACKUP_FILE on success
+# creates a verified dump; sets BACKUP_FILE on success, returns 1 otherwise
 do_backup() {
     ensure_db_running
 
     local db_size free
-    db_size=$(sql "SELECT pg_database_size('$DB_NAME')") || die "Could not read database size."
+    db_size=$(sql "SELECT pg_database_size('$DB_NAME')")
     free=$(df -B1 --output=avail "$BACKUP_DIR" | tail -1 | tr -d ' ')
-    [[ $db_size =~ ^[0-9]+$ && $free =~ ^[0-9]+$ ]] \
-        || die "Could not read the database size or the free space in $BACKUP_DIR."
+    if ! [[ $db_size =~ ^[0-9]+$ && $free =~ ^[0-9]+$ ]]; then
+        err "Could not read the database size or the free space in $BACKUP_DIR."
+        return 1
+    fi
     msg "Database size: $(numfmt --to=iec "$db_size"), free space in $BACKUP_DIR: $(numfmt --to=iec "$free")"
     if [ "$free" -lt "$db_size" ]; then
-        die "Not enough free space for a backup. Free up space or set BACKUP_DIR elsewhere."
+        err "Not enough free space for a backup. Free up space or set BACKUP_DIR elsewhere."
+        return 1
     fi
 
     local stamp n=1 tmp
@@ -177,21 +180,28 @@ do_backup() {
     done
 
     # dump next to the target and move it in only once it checks out
-    tmp=$(mktemp "$BACKUP_DIR/.teslamate-$stamp.XXXXXX") || die "Cannot create a file in $BACKUP_DIR"
+    tmp=$(mktemp "$BACKUP_DIR/.teslamate-$stamp.XXXXXX") || { err "Cannot create a file in $BACKUP_DIR"; return 1; }
     trap 'rm -f "$tmp"; exit 130' INT TERM
     msg "Dumping to $BACKUP_FILE ..."
+    local failed=""
     if ! dc exec -T "$DB_SVC" pg_dump -U "$DB_USER" "$DB_NAME" </dev/null > "$tmp"; then
-        rm -f "$tmp"
-        die "pg_dump failed, no backup written."
+        failed="pg_dump failed"
+    elif ! verify_dump "$tmp"; then
+        failed="Verification failed"
+    elif ! mv "$tmp" "$BACKUP_FILE"; then
+        failed="Could not move the dump to $BACKUP_FILE"
     fi
-    verify_dump "$tmp" || { rm -f "$tmp"; die "Verification failed, no backup written."; }
-    mv "$tmp" "$BACKUP_FILE" || { rm -f "$tmp"; die "Could not move the dump to $BACKUP_FILE"; }
     trap - INT TERM
+    if [ -n "$failed" ]; then
+        rm -f "$tmp"
+        err "$failed, no backup written."
+        return 1
+    fi
     msg "Backup OK: $BACKUP_FILE ($(du -h "$BACKUP_FILE" | cut -f1))"
 }
 
 menu_backup() {
-    do_backup
+    do_backup || return 1
     msg ""
     msg "Backups in $BACKUP_DIR:"
     ls -lht "$BACKUP_DIR"/*.bck 2>/dev/null | awk '{print "  " $5 "\t" $9}'
@@ -250,16 +260,21 @@ menu_restore() {
     warn "This REPLACES everything recorded after the dump was taken."
     confirm_typed RESTORE || { msg "Aborted."; return 0; }
 
-    msg ""
-    msg "Taking a safety backup of the current database first ..."
-    do_backup
-    local safety=$BACKUP_FILE
-
     local apps
     apps=$(app_services)
+    msg ""
     msg "Stopping application services: $(echo "$apps" | tr '\n' ' ')"
     # shellcheck disable=SC2086
     dc stop $apps || { err "Could not stop services."; return 1; }
+
+    msg "Taking a safety backup of the current database first ..."
+    if ! do_backup; then
+        err "Nothing was restored. Starting application services again ..."
+        # shellcheck disable=SC2086
+        dc start $apps || err "Could not start them: docker compose up -d"
+        return 1
+    fi
+    local safety=$BACKUP_FILE
     sql "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname='$DB_NAME' AND pid <> pg_backend_pid()" >/dev/null
 
     if ! restore_into_db "$f"; then
@@ -350,7 +365,7 @@ menu_delete() {
     warn "Deleting a $label cannot be undone without a backup."
     confirm_typed "DELETE $id" || { msg "Aborted."; return 0; }
     if confirm "Take a backup first? (recommended)"; then
-        do_backup
+        do_backup || return 1
     fi
 
     dc exec -T "$DB_SVC" psql -v ON_ERROR_STOP=1 -U "$DB_USER" -d "$DB_NAME" \
@@ -375,7 +390,7 @@ menu_remove_vehicle() {
     msg "Confirm by typing the car's VIN."
     confirm_typed "$vin" || { msg "Aborted."; return 0; }
     msg "A backup is mandatory for this operation."
-    do_backup
+    do_backup || return 1
 
     dc exec -T "$DB_SVC" psql -v ON_ERROR_STOP=1 -U "$DB_USER" -d "$DB_NAME" <<SQL || { err "Removal failed, transaction rolled back."; return 1; }
 BEGIN;
@@ -452,8 +467,18 @@ menu_pg_upgrade() {
     fi
     confirm_typed UPGRADE || { msg "Aborted."; return 0; }
 
+    local apps
+    apps=$(app_services)
+    msg "Stopping application services before the final backup ..."
+    # shellcheck disable=SC2086
+    dc stop $apps || { err "Could not stop services."; return 1; }
     msg "Taking the pre-upgrade backup ..."
-    do_backup
+    if ! do_backup; then
+        err "Nothing was changed. Starting application services again ..."
+        # shellcheck disable=SC2086
+        dc start $apps || err "Could not start them: docker compose up -d"
+        return 1
+    fi
     local dump=$BACKUP_FILE
 
     msg "Stopping the stack ..."
@@ -556,7 +581,7 @@ setup
 case ${1:-} in
     "")      [ -t 0 ] || die "No terminal. For unattended use, run: $0 backup"
              main_menu ;;
-    backup)  do_backup
+    backup)  do_backup || exit 1
              msg "Remember to copy the backup off this host." ;;
     status)  menu_status ;;
     *)       die "Usage: $0 [backup|status]  (no argument starts the menu)" ;;
