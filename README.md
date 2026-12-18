@@ -50,9 +50,9 @@ chmod +x ~/teslamate-maintenance.sh
 ./teslamate-maintenance.sh status   # stack and database overview
 ```
 
-Backups are written to `~/teslamate-backups` as `teslamate-YYYYMMDD-HHMMSS.bck`.
-Copy them off the host: a backup on the same machine does not survive a host
-failure.
+Backups are written to `~/teslamate-backups` as `teslamate-YYYYMMDD-HHMMSS.bck`
+(with `-1`, `-2` added when two land in the same second). Copy them off the
+host: a backup on the same machine does not survive a host failure.
 
 The script creates the backup directory and the dumps readable by your user
 only. Backups made by earlier versions keep their old mode; tighten them once:

@@ -166,13 +166,25 @@ do_backup() {
         die "Not enough free space for a backup. Free up space or set BACKUP_DIR elsewhere."
     fi
 
-    BACKUP_FILE="$BACKUP_DIR/teslamate-$(date +%Y%m%d-%H%M%S).bck"
+    local stamp n=1 tmp
+    stamp=$(date +%Y%m%d-%H%M%S)
+    BACKUP_FILE="$BACKUP_DIR/teslamate-$stamp.bck"
+    while [ -e "$BACKUP_FILE" ]; do
+        BACKUP_FILE="$BACKUP_DIR/teslamate-$stamp-$n.bck"
+        n=$((n + 1))
+    done
+
+    # dump next to the target and move it in only once it checks out
+    tmp=$(mktemp "$BACKUP_DIR/.teslamate-$stamp.XXXXXX") || die "Cannot create a file in $BACKUP_DIR"
+    trap 'rm -f "$tmp"; exit 130' INT TERM
     msg "Dumping to $BACKUP_FILE ..."
-    if ! dc exec -T "$DB_SVC" pg_dump -U "$DB_USER" "$DB_NAME" </dev/null > "$BACKUP_FILE"; then
-        rm -f "$BACKUP_FILE"
-        die "pg_dump failed, backup removed."
+    if ! dc exec -T "$DB_SVC" pg_dump -U "$DB_USER" "$DB_NAME" </dev/null > "$tmp"; then
+        rm -f "$tmp"
+        die "pg_dump failed, no backup written."
     fi
-    verify_dump "$BACKUP_FILE" || { rm -f "$BACKUP_FILE"; die "Verification failed, backup removed."; }
+    verify_dump "$tmp" || { rm -f "$tmp"; die "Verification failed, no backup written."; }
+    mv "$tmp" "$BACKUP_FILE" || { rm -f "$tmp"; die "Could not move the dump to $BACKUP_FILE"; }
+    trap - INT TERM
     msg "Backup OK: $BACKUP_FILE ($(du -h "$BACKUP_FILE" | cut -f1))"
 }
 
