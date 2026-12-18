@@ -378,13 +378,13 @@ menu_delete() {
 menu_remove_vehicle() {
     ensure_db_running
     msg "Cars in the database:"
-    sql_show "SELECT id, name, vin FROM cars ORDER BY id"
+    sql_show "SELECT id, name, vin, settings_id FROM cars ORDER BY id"
 
     local id
     id=$(read_id "Id of the car to REMOVE, with all its data") || return 0
     local vin
     vin=$(sql "SELECT COALESCE(vin,'') FROM cars WHERE id = $id")
-    [ -n "$vin" ] || { err "No car with id $id (or it has no VIN)."; return 1; }
+    [[ $vin =~ ^[A-Za-z0-9]+$ ]] || { err "No car with id $id (or it has no usable VIN)."; return 1; }
 
     warn "This removes the car AND all its drives, charges, positions, states and updates."
     msg "Confirm by typing the car's VIN."
@@ -392,16 +392,30 @@ menu_remove_vehicle() {
     msg "A backup is mandatory for this operation."
     do_backup || return 1
 
-    dc exec -T "$DB_SVC" psql -v ON_ERROR_STOP=1 -U "$DB_USER" -d "$DB_NAME" <<SQL || { err "Removal failed, transaction rolled back."; return 1; }
+    # the settings row is the one cars.settings_id points at, not the one with the car's id,
+    # and deleting it cascades to every car using it, so the car count must drop by exactly one
+    dc exec -T "$DB_SVC" psql -q -v ON_ERROR_STOP=1 -U "$DB_USER" -d "$DB_NAME" <<SQL || { err "Removal failed, nothing was changed."; return 1; }
 BEGIN;
-DELETE FROM cars WHERE id = $id;
-DELETE FROM car_settings WHERE id = $id;
-DELETE FROM charges WHERE charging_process_id IN (SELECT id FROM charging_processes WHERE car_id = $id);
-DELETE FROM charging_processes WHERE car_id = $id;
-DELETE FROM drives WHERE car_id = $id;
-DELETE FROM positions WHERE car_id = $id;
-DELETE FROM states WHERE car_id = $id;
-DELETE FROM updates WHERE car_id = $id;
+DO \$\$
+DECLARE
+    sid bigint;
+    car_count bigint;
+BEGIN
+    SELECT settings_id INTO STRICT sid FROM cars WHERE id = $id AND vin = '$vin' FOR UPDATE;
+    SELECT count(*) INTO car_count FROM cars;
+    DELETE FROM charges WHERE charging_process_id IN (SELECT id FROM charging_processes WHERE car_id = $id);
+    DELETE FROM charging_processes WHERE car_id = $id;
+    DELETE FROM drives WHERE car_id = $id;
+    DELETE FROM positions WHERE car_id = $id;
+    DELETE FROM states WHERE car_id = $id;
+    DELETE FROM updates WHERE car_id = $id;
+    DELETE FROM cars WHERE id = $id;
+    DELETE FROM car_settings WHERE id = sid;
+    IF (SELECT count(*) FROM cars) <> car_count - 1 THEN
+        RAISE EXCEPTION 'removing car % would remove other cars too', $id;
+    END IF;
+END
+\$\$;
 COMMIT;
 SQL
     msg "Car $id removed. Restart the stack so TeslaMate picks up the change: docker compose restart teslamate"
