@@ -76,9 +76,9 @@ newest_position() { sql "SELECT COALESCE(max(date)::text, 'none') FROM positions
 
 wait_for_web() {
     command -v curl >/dev/null || { warn "curl not found on host, skipping web UI check"; return 0; }
-    local i
-    for i in $(seq 1 30); do
-        if curl -fs -o /dev/null "http://localhost:$TM_WEB_PORT"; then
+    local deadline=$((SECONDS + 60))
+    while [ "$SECONDS" -lt "$deadline" ]; do
+        if curl -fs -m 5 -o /dev/null "http://localhost:$TM_WEB_PORT"; then
             msg "TeslaMate web UI is answering on port $TM_WEB_PORT."
             return 0
         fi
@@ -161,6 +161,8 @@ do_backup() {
     local db_size free
     db_size=$(sql "SELECT pg_database_size('$DB_NAME')") || die "Could not read database size."
     free=$(df -B1 --output=avail "$BACKUP_DIR" | tail -1 | tr -d ' ')
+    [[ $db_size =~ ^[0-9]+$ && $free =~ ^[0-9]+$ ]] \
+        || die "Could not read the database size or the free space in $BACKUP_DIR."
     msg "Database size: $(numfmt --to=iec "$db_size"), free space in $BACKUP_DIR: $(numfmt --to=iec "$free")"
     if [ "$free" -lt "$db_size" ]; then
         die "Not enough free space for a backup. Free up space or set BACKUP_DIR elsewhere."
@@ -267,9 +269,14 @@ menu_restore() {
         exit 1
     fi
 
-    msg "Starting application services ..."
+    msg "Database restored. Starting application services ..."
     # shellcheck disable=SC2086
-    dc start $apps
+    if ! dc start $apps; then
+        err "Could not start the application services. The restored database is in place;"
+        err "start the stack with: docker compose up -d"
+        err "Safety backup of the replaced state: $safety"
+        exit 1
+    fi
     wait_for_web || true
     msg "Restore done. Newest position now: $(newest_position)"
     msg "Safety backup of the replaced state: $safety"
@@ -472,8 +479,12 @@ menu_pg_upgrade() {
         exit 1
     fi
 
-    msg "Starting the full stack ..."
-    dc up -d
+    msg "Database restored. Starting the full stack ..."
+    if ! dc up -d; then
+        err "docker compose up -d failed. The new database holds the restored data;"
+        err "fix the cause and start the stack. Pre-upgrade dump: $dump"
+        exit 1
+    fi
     wait_for_web || true
     msg "PostgreSQL upgrade done. Now running: $(sql "SHOW server_version"). Pre-upgrade dump: $dump"
 }
