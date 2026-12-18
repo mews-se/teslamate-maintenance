@@ -11,6 +11,9 @@
 
 set -u -o pipefail
 
+# dumps hold every drive and position, keep them to this user
+umask 077
+
 TM_DIR=${TM_DIR:-}
 BACKUP_DIR=${BACKUP_DIR:-$HOME/teslamate-backups}
 TM_WEB_PORT=${TM_WEB_PORT:-4000}

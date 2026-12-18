@@ -54,6 +54,13 @@ Backups are written to `~/teslamate-backups` as `teslamate-YYYYMMDD-HHMMSS.bck`.
 Copy them off the host: a backup on the same machine does not survive a host
 failure.
 
+The script creates the backup directory and the dumps readable by your user
+only. Backups made by earlier versions keep their old mode; tighten them once:
+
+```bash
+chmod 700 ~/teslamate-backups && chmod 600 ~/teslamate-backups/*.bck
+```
+
 ## Configuration
 
 Everything is optional and set via environment variables:
