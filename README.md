@@ -25,7 +25,13 @@ TeslaMate maintenance - /home/user/teslamate (database teslamate on service data
 - Every dump is verified (pg_dump start and end markers) before it is trusted,
   both when created and before a restore.
 - Restore, vehicle removal and PostgreSQL upgrades take a verified backup of the
-  current database first, automatically. Deleting a drive or charge offers one.
+  current database first, automatically. Restore and upgrade stop the
+  application services before that backup. Deleting a drive or charge offers
+  one.
+- A restore replaces the schemas and loads the dump in one transaction, so a
+  dump that fails halfway leaves the database as it was.
+- Vehicle removal deletes the settings row the car points at, and rolls back
+  unless exactly one car is gone.
 - Destructive actions require a typed confirmation: `RESTORE`, `DELETE <id>`,
   the car's VIN, or `UPGRADE`.
 - Free disk space is checked against the database size before every backup.
