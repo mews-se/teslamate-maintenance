@@ -30,9 +30,10 @@ TeslaMate maintenance - /home/user/teslamate (database teslamate on service data
   the car's VIN, or `UPGRADE`.
 - Free disk space is checked against the database size before every backup.
 - Closing a drive or charge is refused if it already has an end date.
-- The PostgreSQL upgrade refuses to run until the image tag in
-  docker-compose.yml has been changed, and aborts if the database does not use
-  the standard named volume.
+- The PostgreSQL upgrade refuses to run until the image tag of the database
+  service has been changed, and refuses a downgrade. It only deletes the named
+  volume the running database keeps its data directory on, and only when that
+  volume belongs to the compose project and no other container uses it.
 - A lock file prevents two instances from running at the same time.
 
 ## Install
@@ -86,12 +87,10 @@ service.
 - `flock`, `numfmt` and GNU `df`; `curl` is optional and only used for the web
   UI check
 
-The PostgreSQL upgrade finds the database volume as `<project>_<volume>`, the
-project being `COMPOSE_PROJECT_NAME` or the lowercased directory name, so with
-a top-level `name:` in the compose file, set `COMPOSE_PROJECT_NAME` to the same
-value. Moving to postgres 18 also needs the volume mounted at
-`/var/lib/postgresql` instead of `/var/lib/postgresql/data`; the script warns
-about it but does not edit the compose file.
+Moving to postgres 18 also needs the volume mounted at `/var/lib/postgresql`
+instead of `/var/lib/postgresql/data`. Before anything is deleted the script
+pulls the new image and checks that its data directory lands on the database
+volume as the compose file mounts it; it does not edit the compose file.
 
 ## License
 

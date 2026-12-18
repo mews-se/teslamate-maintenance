@@ -72,6 +72,13 @@ ensure_db_running() {
 
 app_services() { dc config --services | grep -vx "$DB_SVC"; }
 
+# "destination|type|name" of the mount that holds a container's data directory
+data_mount() {
+    docker inspect -f '{{range .Mounts}}{{.Destination}}|{{.Type}}|{{.Name}}{{println}}{{end}}' "$1" 2>/dev/null \
+        | awk -F'|' -v d="$2" '$1 != "" && (d == $1 || index(d, $1 "/") == 1) { print length($1) "|" $0 }' \
+        | sort -t'|' -k1,1rn | head -1 | cut -d'|' -f2-
+}
+
 newest_position() { sql "SELECT COALESCE(max(date)::text, 'none') FROM positions" 2>/dev/null || echo "unknown"; }
 
 wait_for_web() {
@@ -442,15 +449,15 @@ menu_reindex() {
 menu_pg_upgrade() {
     ensure_db_running
 
-    local running_major compose_image compose_major
+    local running_major compose_image compose_major=""
     running_major=$(sql "SHOW server_version" | cut -d. -f1 | tr -d ' ')
-    compose_image=$(dc config --images | grep -E '(^|/)postgres:' | head -1)
-    compose_major=$(echo "$compose_image" | sed 's/.*postgres://' | grep -o '^[0-9]*')
+    compose_image=$(dc config --images "$DB_SVC" 2>/dev/null | head -1)
+    [[ $compose_image =~ (^|/)postgres:([0-9]+) ]] && compose_major=${BASH_REMATCH[2]}
     msg "Running PostgreSQL major version: $running_major"
     msg "Compose file image:               $compose_image (major $compose_major)"
 
     if [ -z "$compose_major" ]; then
-        die "Could not read a postgres version from the compose file."
+        die "Could not read a postgres version from the image of '$DB_SVC' in the compose file."
     fi
     if [ "$running_major" = "$compose_major" ]; then
         msg ""
@@ -458,27 +465,51 @@ menu_pg_upgrade() {
         msg "To upgrade: edit the postgres image tag in docker-compose.yml first, then rerun this."
         return 0
     fi
-
-    local vols vol project real_vol
-    vols=$(dc config --volumes | grep -i db || true)
-    if [ "$(echo "$vols" | grep -c .)" != "1" ]; then
-        err "Expected exactly one compose volume matching 'db', found:"
-        err "${vols:-  (none - the database may use a bind mount)}"
-        err "This upgrade path only supports the standard named volume - do it manually per the docs."
+    if [ "$compose_major" -lt "$running_major" ]; then
+        err "The compose file asks for PostgreSQL $compose_major, older than the running $running_major."
+        err "Downgrades are not supported - put the image tag back."
         return 1
     fi
-    vol=$vols
-    project=${COMPOSE_PROJECT_NAME:-$(basename "$PWD" | tr '[:upper:]' '[:lower:]')}
-    real_vol="${project}_${vol}"
-    docker volume inspect "$real_vol" >/dev/null 2>&1 || { err "Volume $real_vol not found."; return 1; }
+
+    # only the volume the running database keeps its data in, made by this project and used by nothing else
+    local db_id pgdata dest type vol project
+    db_id=$(dc ps -q "$DB_SVC" | head -1)
+    pgdata=$(container_env "$DB_SVC" PGDATA)
+    IFS='|' read -r dest type vol <<< "$(data_mount "$db_id" "$pgdata")"
+    if [ -z "$pgdata" ] || [ "$type" != volume ] || [ -z "$vol" ]; then
+        err "The data directory ${pgdata:-(no PGDATA)} of '$DB_SVC' is not on a named volume${dest:+ ($type mount at $dest)}."
+        err "This upgrade path only supports a named volume - do it manually per the docs."
+        return 1
+    fi
+    project=$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project"}}' "$db_id")
+    if [ -z "$project" ] || [ "$(docker volume inspect -f '{{index .Labels "com.docker.compose.project"}}' "$vol")" != "$project" ]; then
+        err "Volume $vol was not created by this compose project (external?) - do it manually per the docs."
+        return 1
+    fi
+    if [ "$(docker ps -a --no-trunc -q --filter "volume=$vol")" != "$db_id" ]; then
+        err "Volume $vol is used by other containers too - do it manually per the docs."
+        return 1
+    fi
+
+    # the new image's data directory must land on that volume as the compose file mounts it;
+    # postgres 18 moved it, and refuses to start on a volume left at the old path
+    local key new_pgdata
+    key=$(docker volume inspect -f '{{index .Labels "com.docker.compose.volume"}}' "$vol")
+    msg "Pulling $compose_image ..."
+    dc pull -q "$DB_SVC" || { err "Could not pull $compose_image."; return 1; }
+    new_pgdata=$(docker image inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$compose_image" | sed -n 's/^PGDATA=//p')
+    if [ -z "$new_pgdata" ] || ! dc config "$DB_SVC" | awk -v d="$new_pgdata" -v k="$key" '
+            $1 == "source:" { src = $2 }
+            $1 == "target:" && src == k && (d == $2 || index(d, $2 "/") == 1) { ok = 1 }
+            END { exit !ok }'; then
+        err "$compose_image keeps its data in ${new_pgdata:-(no PGDATA)}, which is not on volume $vol as"
+        err "docker-compose.yml mounts it. From postgres 18 on, mount the volume at /var/lib/postgresql."
+        return 1
+    fi
 
     msg ""
-    warn "This upgrades PostgreSQL $running_major -> $compose_major by DELETING volume $real_vol"
+    warn "This upgrades PostgreSQL $running_major -> $compose_major by DELETING volume $vol"
     warn "and restoring from a fresh backup. The whole stack will be down meanwhile."
-    if [ "$compose_major" -ge 18 ] && [ "$running_major" -lt 18 ]; then
-        warn "postgres 18 changed the data path: the volume must be mounted at"
-        warn "/var/lib/postgresql (not .../data) in docker-compose.yml. Verify before continuing."
-    fi
     confirm_typed UPGRADE || { msg "Aborted."; return 0; }
 
     local apps
@@ -497,7 +528,7 @@ menu_pg_upgrade() {
 
     msg "Stopping the stack ..."
     dc down || { err "docker compose down failed."; return 1; }
-    docker volume rm "$real_vol" || { err "Could not remove $real_vol. Stack is down; investigate, then docker compose up -d."; exit 1; }
+    docker volume rm "$vol" || { err "Could not remove $vol. Stack is down; investigate, then docker compose up -d."; exit 1; }
 
     msg "Starting the new database ..."
     dc up -d "$DB_SVC" || { err "Could not start $DB_SVC. Dump is at $dump."; exit 1; }
@@ -509,7 +540,7 @@ menu_pg_upgrade() {
         fi
         sleep 2
     done
-    [ "$ready" = 1 ] || { err "New database did not become ready. Dump is at $dump."; exit 1; }
+    [ "$ready" = 1 ] || { err "New database did not become ready (docker compose logs $DB_SVC). Dump is at $dump."; exit 1; }
     sleep 3   # let the entrypoint finish its init restart before loading
 
     if ! restore_into_db "$dump"; then
