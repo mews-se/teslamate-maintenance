@@ -6,7 +6,7 @@ installation running on docker compose. It wraps the
 TeslaMate docs in a single script with built-in checks and confirmations.
 
 ```
-TeslaMate maintenance - /home/user/teslamate
+TeslaMate maintenance - /home/user/teslamate (database teslamate on service database)
   1) Stack status
   2) Backup database
   3) Restore database from backup
@@ -64,8 +64,12 @@ Everything is optional and set via environment variables:
 | `BACKUP_DIR`  | `~/teslamate-backups`            | where backups are written        |
 | `TM_WEB_PORT` | `4000`                           | host port of the TeslaMate web UI |
 
-`TM_DB_USER` and `TM_DB_NAME` are read from the `.env` file of the compose
-project, falling back to `teslamate`.
+The database name and user come from the teslamate container's
+`DATABASE_NAME` and `DATABASE_USER`, then from the database container's
+`POSTGRES_DB` and `POSTGRES_USER`, then from `TM_DB_NAME` and `TM_DB_USER` in
+the project's `.env`, falling back to `teslamate`. The script refuses to run
+when TeslaMate's `DATABASE_HOST` points anywhere but the project's database
+service.
 
 ## Requirements
 

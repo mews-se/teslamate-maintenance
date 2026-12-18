@@ -51,7 +51,15 @@ sql() { dc exec -T "$DB_SVC" psql -U "$DB_USER" -d "$DB_NAME" -tAX -c "$1" </dev
 # aligned output with headers, for showing rows to the user
 sql_show() { dc exec -T "$DB_SVC" psql -U "$DB_USER" -d "$DB_NAME" -X -P pager=off -c "$1" </dev/null; }
 
-env_get() { sed -n "s/^$1=//p" "$TM_DIR/.env" 2>/dev/null | tail -1 | tr -d '\r"'; }
+env_get() { sed -n "s/^$1=//p" "$TM_DIR/.env" 2>/dev/null | tail -1 | tr -d "\r\"'"; }
+
+# a variable from a service container's environment, empty without a container
+container_env() {
+    local id
+    id=$(dc ps -a -q "$1" 2>/dev/null | head -1)
+    [ -n "$id" ] || return 0
+    docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$id" 2>/dev/null | sed -n "s/^$2=//p" | head -1
+}
 
 db_running() { grep -qx "$DB_SVC" <<< "$(dc ps --status running --services 2>/dev/null)"; }
 
@@ -93,7 +101,9 @@ find_tm_dir() {
 setup() {
     docker compose version >/dev/null 2>&1 || die "docker compose (v2) is required and must be runnable by this user."
     [ -n "$TM_DIR" ] || find_tm_dir
+    case $BACKUP_DIR in /*) ;; *) BACKUP_DIR=$PWD/$BACKUP_DIR ;; esac
     cd "$TM_DIR" || die "Cannot enter $TM_DIR"
+    TM_DIR=$PWD
 
     local services
     services=$(dc config --services 2>/dev/null) || die "docker compose config failed in $TM_DIR"
@@ -107,8 +117,22 @@ setup() {
     fi
     grep -qx teslamate <<< "$services" || die "No 'teslamate' service in the compose file."
 
-    DB_USER=$(env_get TM_DB_USER); DB_USER=${DB_USER:-teslamate}
-    DB_NAME=$(env_get TM_DB_NAME); DB_NAME=${DB_NAME:-teslamate}
+    # what teslamate connects to, then what the database was created with, then .env
+    DB_USER=$(container_env teslamate DATABASE_USER)
+    DB_NAME=$(container_env teslamate DATABASE_NAME)
+    : "${DB_USER:=$(container_env "$DB_SVC" POSTGRES_USER)}"
+    : "${DB_NAME:=$(container_env "$DB_SVC" POSTGRES_DB)}"
+    : "${DB_USER:=$(env_get TM_DB_USER)}"
+    : "${DB_NAME:=$(env_get TM_DB_NAME)}"
+    : "${DB_USER:=teslamate}"
+    : "${DB_NAME:=teslamate}"
+
+    local db_host db_container
+    db_host=$(container_env teslamate DATABASE_HOST)
+    db_container=$(docker inspect -f '{{.Name}}' "$(dc ps -a -q "$DB_SVC" 2>/dev/null | head -1)" 2>/dev/null)
+    if [ -n "$db_host" ] && [ "$db_host" != "$DB_SVC" ] && [ "$db_host" != "${db_container#/}" ]; then
+        die "TeslaMate connects to database host '$db_host', not to the '$DB_SVC' service of this project."
+    fi
 
     mkdir -p "$BACKUP_DIR" || die "Cannot create $BACKUP_DIR"
 
@@ -469,7 +493,7 @@ menu_status() {
 main_menu() {
     while true; do
         msg ""
-        msg "${BOLD}TeslaMate maintenance${RESET} - $TM_DIR"
+        msg "${BOLD}TeslaMate maintenance${RESET} - $TM_DIR (database $DB_NAME on service $DB_SVC)"
         msg "  1) Stack status"
         msg "  2) Backup database"
         msg "  3) Restore database from backup"
